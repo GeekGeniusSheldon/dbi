@@ -25,7 +25,7 @@ def put_u32(data: bytearray, offset: int, value: int) -> None:
 
 
 def validate_translation(blob: bytes) -> dict:
-    if len(blob) < 32 or blob[:8] != b"DBITRNS\\0":
+    if len(blob) < 32 or blob[:8] != b"DBITRNS\0":
         raise ValueError("translation.bin 的 DBITRNS 文件头无效")
 
     version, count, stride, ru_off, tr_off, glyph_off = struct.unpack_from("<6I", blob, 8)
