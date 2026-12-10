@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Build a self-contained DBI 921 NRO with the repository's translation.bin embedded.
+"""Build a self-contained DBI 921 NRO with translation.bin appended to the NRO file.
 
-The translation table is appended to the mapped .data segment. The DBIPatcher 921
-loader is reconstructed from its pinned source layout, then replaced with a loader
-that points directly at the embedded table instead of opening sdmc:/.../translation.bin.
+The NRO executable/data/BSS layout is not changed. The translation table is appended
+after the existing NRO/ASET payload with a 16-byte footer. On first SD file access,
+the injected loader reads sdmc:/switch/DBI/DBI.nro itself, locates the footer and
+publishes a pointer to the embedded DBITRNS table.
 """
 
 from __future__ import annotations
@@ -16,12 +17,13 @@ import sys
 from pathlib import Path
 
 
+FOOTER_MAGIC = int.from_bytes(b"DBIEMB01", "little")
+FOOTER_SIZE = 16
+SELF_PATH = b"sdmc:/switch/DBI/DBI.nro"
+
+
 def u32(data: bytes | bytearray, offset: int) -> int:
     return struct.unpack_from("<I", data, offset)[0]
-
-
-def put_u32(data: bytearray, offset: int, value: int) -> None:
-    struct.pack_into("<I", data, offset, value)
 
 
 def validate_translation(blob: bytes) -> dict:
@@ -50,9 +52,8 @@ def validate_translation(blob: bytes) -> dict:
             raise ValueError(
                 f"无字形区的翻译表长度不匹配：预期 {index_end}，实际 {len(blob)}"
             )
-    else:
-        if glyph_off < index_end or glyph_off % 8 or glyph_off + 8 > len(blob):
-            raise ValueError("字形区偏移无效")
+    elif glyph_off < index_end or glyph_off % 8 or glyph_off + 8 > len(blob):
+        raise ValueError("字形区偏移无效")
 
     values = []
     for i in range(count):
@@ -82,14 +83,18 @@ def validate_translation(blob: bytes) -> dict:
     }
 
 
-def make_embedded_loader(v, pool_addr: int, apply_addr: int, table_addr: int, table_size: int):
-    """Same state/format checks as DBIPatcher 921, but table pointer is built-in."""
+def make_embedded_loader(v, path_addr: int, pool_addr: int, apply_addr: int, table_size: int):
+    """Use DBI's own file reader to load DBI.nro, then select its trailing table."""
     from dbi_translate.asm import movk_seq
     from dbi_translate.runtime import FILE_MAGIC, STATE_READY_HI
 
     if not v.font_buf or not apply_addr:
         raise ValueError("本构建器按 DBI 921（含字体覆盖钩子）布局设计")
+    if len(SELF_PATH) >= 32:
+        raise ValueError("内置 NRO 路径必须小于代码洞中的 32 字节路径槽")
 
+    # DBIPatcher's loader state and v3 table checks are retained. Only the source of
+    # (table pointer, table length) changes: they are extracted from the NRO's footer.
     size_check = [
         ("I", "ldr w14, [x10, #0x1c]"),
         ("I", "cbz w14, {ld_exact}"),
@@ -132,12 +137,35 @@ def make_embedded_loader(v, pool_addr: int, apply_addr: int, table_addr: int, ta
         ("I", "b.hs {ld_ret}"),
         ("I", "mov w9, #1"),
         ("I", "str w9, [x19]"),
-        # X10 = embedded DBITRNS table; X11 = exact embedded byte length.
-        ("ADRP", 10, table_addr),
-        ("I", f"add x10, x10, #{table_addr & 0xFFF:#x}"),
-        *movk_seq(11, table_size),
-        ("I", "cmp x11, #32"),
+        # Read the running NRO from its standard DBI path into the persistent string.
+        ("I", f"mov x0, #{len(SELF_PATH)}"),
+        ("ADRP", 1, path_addr),
+        ("I", f"add x1, x1, #{path_addr & 0xFFF:#x}"),
+        ("ADRP", 8, v.persist),
+        ("I", f"add x8, x8, #{v.persist & 0xFFF:#x}"),
+        ("I", f"bl {v.reader_fn:#x}"),
+        ("ADRP", 9, v.persist),
+        ("I", f"add x9, x9, #{v.persist & 0xFFF:#x}"),
+        ("I", "ldr x10, [x9]"),             # entire NRO file data
+        ("I", "ldr x11, [x9, #8]"),         # entire NRO file length
+        ("I", f"cmp x11, #{FOOTER_SIZE}"),
         ("I", "b.lo {ld_fail}"),
+        # Footer: 8-byte DBIEMB01 magic, then u64 translation-table length.
+        ("I", "add x12, x10, x11"),
+        ("I", f"sub x12, x12, #{FOOTER_SIZE}"),
+        ("I", "ldr x13, [x12]"),
+        *movk_seq(14, FOOTER_MAGIC),
+        ("I", "cmp x13, x14"),
+        ("I", "b.ne {ld_fail}"),
+        ("I", "ldr x14, [x12, #8]"),        # table length
+        ("I", f"cmp x14, #32"),
+        ("I", "b.lo {ld_fail}"),
+        ("I", f"sub x15, x11, #{FOOTER_SIZE}"),
+        ("I", "cmp x14, x15"),
+        ("I", "b.hi {ld_fail}"),
+        ("I", "sub x10, x12, x14"),         # table pointer
+        ("I", "mov x11, x14"),              # table length
+        # Standard DBITRNS header and version validation.
         ("I", "ldr x12, [x10]"),
         *movk_seq(13, FILE_MAGIC),
         ("I", "cmp x12, x13"),
@@ -191,7 +219,6 @@ def build(args) -> dict:
 
     sys.path.insert(0, str(patcher_dir / "vendor"))
     from dbi_translate.asm import assemble
-    from dbi_translate.hooks import reader_hook
     from dbi_translate.runtime import (
         PATH_STR,
         STATE_MAGIC,
@@ -212,33 +239,24 @@ def build(args) -> dict:
 
     if len(base) < 0x80 or base[0x10:0x14] != b"NRO0":
         raise ValueError("基础文件不是有效的 NRO0 文件")
-
     nro_size = u32(base, 0x18)
-    data_off = u32(base, 0x30)
-    data_size = u32(base, 0x34)
-    bss_size = u32(base, 0x38)
-    data_end = data_off + data_size
-    if not (0x80 <= data_end <= nro_size <= len(base)):
-        raise ValueError(
-            f"NRO 区段边界异常：data_end={data_end:#x}, "
-            f"nro_size={nro_size:#x}, file_size={len(base):#x}"
-        )
+    if not (0x80 <= nro_size <= len(base)):
+        raise ValueError("NRO header size 字段异常")
+    if nro_size < len(base) and base[nro_size : nro_size + 4] != b"ASET":
+        raise ValueError("NRO 资产区不是 ASET，拒绝在未知文件结构上追加翻译")
 
     mod0 = u32(base, 4)
     if mod0 + 16 > len(base) or base[mod0 : mod0 + 4] != b"MOD0":
         raise ValueError("NRO 中找不到有效 MOD0")
-    bss_field = mod0 + 12
-    if v.bss_end is None or bss_field != v.bss_end[0]:
+    if v.bss_end is None or mod0 + 12 != v.bss_end[0]:
         raise ValueError("DBI 921 的 MOD0 bss_end 偏移与源码配置不符")
-    if u32(base, bss_field) != v.bss_end[2]:
+    if u32(base, v.bss_end[0]) != v.bss_end[2]:
         raise ValueError(
             "基础 NRO 的 bss_end 与 DBIPatcher 921 源码不匹配，拒绝对未知 NRO 打补丁"
         )
-    old_image_end = data_end + bss_size
-    if mod0 + u32(base, bss_field) != old_image_end:
-        raise ValueError("基础 NRO 的 MOD0/BSS 区段边界未通过检查")
 
-    # Reconstruct the exact 921 code-cave layout emitted by DBIPatcher.
+    # Reconstruct the exact 921 code-cave layout emitted by the pinned DBIPatcher source.
+    # Keep the original 32-byte path reservation so every subsequent code address matches.
     cave_start, cave_end = v.cave
     path_addr = cave_start
     pool_addr = (cave_start + len(PATH_STR) + 7) & ~7
@@ -255,13 +273,12 @@ def build(args) -> dict:
     addr += len(sl)
 
     vl = assemble(value_lookup(v, pool_addr), addr)
-    vl_base = addr
     addr += len(vl)
 
     loader_addr = addr
     old_loader = assemble(external_loader(v, path_addr, pool_addr, ag_base), loader_addr)
     new_loader = assemble(
-        make_embedded_loader(v, pool_addr, ag_base, data_end, len(table)),
+        make_embedded_loader(v, path_addr, pool_addr, ag_base, len(table)),
         loader_addr,
     )
 
@@ -271,7 +288,7 @@ def build(args) -> dict:
         raise ValueError("基础 NRO 的 DBIPatcher 状态常量不匹配")
     if base[loader_addr : loader_addr + len(old_loader)] != old_loader:
         raise ValueError(
-            "基础 NRO 的 921 外置翻译加载器与当前源码不一致；"
+            "基础 NRO 的 921 外置翻译加载器与固定版本源码不一致；"
             "为避免破坏 NRO，已停止生成"
         )
     if len(new_loader) > len(old_loader):
@@ -281,53 +298,31 @@ def build(args) -> dict:
         )
     if (len(old_loader) - len(new_loader)) % 4:
         raise ValueError("加载器替换长度未对齐")
+    if len(base) + len(table) + FOOTER_SIZE >= 0xFFFFFFFF:
+        raise ValueError("输出文件长度超出 NRO 32 位大小限制")
 
-    embedded_end = data_end + len(table)
-    # The table must stay in the mapped .data segment and not overwrite the patcher's
-    # persistent state, scratch buffer, or the expanded BSS area.
-    if embedded_end > min(v.state, v.persist, v.scratch):
-        raise ValueError(
-            f"内置翻译表会覆盖补丁状态区：表末尾 {embedded_end:#x}, "
-            f"状态区起点 {min(v.state, v.persist, v.scratch):#x}"
-        )
-    new_image_end = old_image_end + len(table)
-    if v.scratch + 0x200 > new_image_end:
-        raise ValueError("扩展后的 BSS 不足以容纳 DBIPatcher 状态区")
-
+    # This strategy deliberately leaves all executable segments, NRO headers,
+    # MOD0 offsets, BSS addresses, font buffer and persistent state untouched.
+    footer = struct.pack("<QQ", FOOTER_MAGIC, len(table))
     out = bytearray(base)
-    # Insert at the end of the initialized data segment, before the NRO asset section.
-    out[data_end:data_end] = table
-    put_u32(out, 0x18, nro_size + len(table))
-    put_u32(out, 0x34, data_size + len(table))
-    put_u32(out, bss_field, v.bss_end[2] + len(table))
+    out.extend(table)
+    out.extend(footer)
 
+    # Change only the path literal and the loader code in the existing patch cave.
+    out[path_addr : path_addr + len(PATH_STR)] = SELF_PATH.ljust(len(PATH_STR), b"\0")
     padded_loader = new_loader + (b"\x1f\x20\x03\xd5" * ((len(old_loader) - len(new_loader)) // 4))
     out[loader_addr : loader_addr + len(old_loader)] = padded_loader
 
-    # Re-read the NRO and table fields after insertion.
-    if out[data_end : data_end + len(table)] != table:
-        raise ValueError("翻译表写入校验失败")
-    if u32(out, 0x18) != nro_size + len(table):
-        raise ValueError("NRO size 字段更新失败")
-    if u32(out, 0x34) != data_size + len(table):
-        raise ValueError("NRO data segment size 字段更新失败")
-    if u32(out, bss_field) != v.bss_end[2] + len(table):
-        raise ValueError("MOD0 bss_end 更新失败")
-    if mod0 + u32(out, bss_field) != (data_end + len(table)) + bss_size:
-        raise ValueError("扩展后的 BSS 结尾校验失败")
+    # Validate the appended payload and unchanged NRO executable/BSS metadata.
+    payload_start = len(base)
+    if out[payload_start : payload_start + len(table)] != table:
+        raise ValueError("内置翻译表写入校验失败")
+    if out[-FOOTER_SIZE:] != footer:
+        raise ValueError("内置翻译表尾部标记写入校验失败")
+    if u32(out, 0x18) != nro_size or u32(out, v.bss_end[0]) != v.bss_end[2]:
+        raise ValueError("NRO 头或 BSS 地址被意外修改")
     if out[loader_addr : loader_addr + len(new_loader)] != new_loader:
         raise ValueError("内置加载器写入校验失败")
-    if out[data_end : data_end + len(table)] != table:
-        raise ValueError("内置翻译表回读校验失败")
-
-    # Recalculate the executable asset boundary. Existing ASET offsets are relative
-    # to the ASET header and remain valid because the whole asset section moved intact.
-    new_nro_size = u32(out, 0x18)
-    asset_magic = out[new_nro_size : new_nro_size + 4]
-    if asset_magic and asset_magic != b"ASET":
-        raise ValueError(
-            f"NRO 资产区签名异常：{asset_magic!r}；原始 ASET 应整体后移"
-        )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(out)
@@ -340,11 +335,13 @@ def build(args) -> dict:
         "translation_table": table_info,
         "nro_bytes_before": len(base),
         "nro_bytes_after": len(out),
-        "embedded_offset": data_end,
+        "embedded_offset": payload_start,
         "embedded_bytes": len(table),
+        "footer_magic": "DBIEMB01",
         "loader_offset": loader_addr,
         "loader_old_bytes": len(old_loader),
         "loader_new_bytes": len(new_loader),
+        "translation_source_path": SELF_PATH.decode("ascii"),
         "nro_sha256": hashlib.sha256(out).hexdigest(),
         "translation_sha256": hashlib.sha256(table).hexdigest(),
     }
