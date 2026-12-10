@@ -1,0 +1,59 @@
+name: Build standalone Chinese DBI 921
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "translation.bin"
+      - "scripts/build_embedded_dbi.py"
+      - ".github/workflows/build-embedded-dbi.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out translation repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Download pinned DBIPatcher 921 source
+        run: |
+          git clone --quiet https://github.com/rashevskyv/DBIPatcher.git build/DBIPatcher
+          git -C build/DBIPatcher checkout --quiet d719b4dcbaa8ba6e478ebc87aa282e38c6680a18
+
+      - name: Download matching DBIPatcher 921 base NRO
+        run: |
+          mkdir -p build dist
+          curl --fail --location --retry 3 \
+            https://github.com/rashevskyv/DBIPatcher/releases/download/921/DBI.nro \
+            --output build/DBI-921-patched.nro
+
+      - name: Install patcher assembler dependencies
+        run: python -m pip install --disable-pip-version-check capstone keystone-engine
+
+      - name: Build standalone DBI.nro
+        run: |
+          python scripts/build_embedded_dbi.py \
+            --base build/DBI-921-patched.nro \
+            --translation translation.bin \
+            --patcher build/DBIPatcher \
+            --output dist/DBI.nro
+
+      - name: Upload standalone NRO
+        uses: actions/upload-artifact@v6
+        with:
+          name: DBI-921-embedded-zhcn
+          path: |
+            dist/DBI.nro
+            dist/DBI.nro.json
+          if-no-files-found: error
+          retention-days: 30
