@@ -28,7 +28,7 @@ jobs:
       - name: Download pinned DBIPatcher 921 source
         run: |
           git clone --quiet https://github.com/rashevskyv/DBIPatcher.git build/DBIPatcher
-          git -C build/DBIPatcher checkout --quiet d719b4dcbaa8ba6e478ebc87aa282e38c6680a18
+          git -C build/DBIPatcher checkout --quiet a97b7af86ff9b94f0d13ac96f02b400cfa567139
 
       - name: Download matching DBIPatcher 921 base NRO
         run: |
