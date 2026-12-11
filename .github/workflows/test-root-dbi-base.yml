@@ -33,6 +33,46 @@ jobs:
           cp DBI.nro build/DBI-921-patched.nro
       - name: Install assembler dependencies
         run: python -m pip install --disable-pip-version-check capstone keystone-engine
+
+      - name: Diagnose embedded loader differences
+        run: |
+          python - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("build/DBIPatcher/vendor").resolve()))
+          from dbi_translate.asm import assemble
+          from dbi_translate.runtime import PATH_STR, apply_glyphs, loader, shared_lookup, value_lookup
+          from dbi_translate.versions import VERSIONS
+          from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+
+          v = VERSIONS["921"]
+          cave_start, cave_end = v.cave
+          path_addr = cave_start
+          pool_addr = (cave_start + len(PATH_STR) + 7) & ~7
+          addr = pool_addr + 8
+          ag_base = 0
+          if v.font_buf:
+              ag = assemble(apply_glyphs(v, pool_addr), addr)
+              ag_base = addr
+              addr += len(ag)
+          addr += len(assemble(shared_lookup(v, pool_addr), addr))
+          addr += len(assemble(value_lookup(v, pool_addr), addr))
+          loader_addr = addr
+          expected = assemble(loader(v, path_addr, pool_addr, ag_base), loader_addr)
+          actual = Path("DBI.nro").read_bytes()[loader_addr:loader_addr + len(expected)]
+          print(f"LOADER_ADDR={loader_addr:#x} EXPECTED_LEN={len(expected)}")
+          print(f"ROOT_FILE_LEN={Path('DBI.nro').stat().st_size} MATCH={actual == expected}")
+          mismatch = [i for i,(a,b) in enumerate(zip(actual,expected)) if a != b]
+          print(f"MISMATCH_BYTES={len(mismatch)} FIRST={mismatch[:80]}")
+          md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+          print("--- ROOT NRO LOADER ---")
+          for ins in md.disasm(actual, loader_addr):
+              print(f"{ins.address:08x}: {ins.mnemonic} {ins.op_str}")
+          print("--- EXPECTED LOADER ---")
+          for ins in md.disasm(expected, loader_addr):
+              print(f"{ins.address:08x}: {ins.mnemonic} {ins.op_str}")
+          PY
+
       - name: Build standalone NRO from repository-root base
         run: |
           python scripts/build_embedded_dbi.py \
