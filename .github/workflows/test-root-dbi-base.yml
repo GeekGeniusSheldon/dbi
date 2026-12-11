@@ -1,0 +1,52 @@
+name: Validate root DBI NRO as embedded base
+
+on:
+  push:
+    branches: [test/root-dbi-base]
+    paths:
+      - ".github/workflows/test-root-dbi-base.yml"
+      - "DBI.nro"
+      - "translation.bin"
+      - "scripts/build_embedded_dbi.py"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-root-base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Download pinned DBIPatcher 921 source
+        run: |
+          git clone --quiet https://github.com/rashevskyv/DBIPatcher.git build/DBIPatcher
+          git -C build/DBIPatcher checkout --quiet a97b7af86ff9b94f0d13ac96f02b400cfa567139
+      - name: Use the repository-root DBI.nro
+        run: |
+          mkdir -p build dist
+          cp DBI.nro build/DBI-921-patched.nro
+      - name: Install assembler dependencies
+        run: python -m pip install --disable-pip-version-check capstone keystone-engine
+      - name: Build standalone NRO from repository-root base
+        run: |
+          python scripts/build_embedded_dbi.py \
+            --base build/DBI-921-patched.nro \
+            --translation translation.bin \
+            --patcher build/DBIPatcher \
+            --output dist/DBI.nro
+      - name: Upload root-based standalone NRO
+        uses: actions/upload-artifact@v6
+        with:
+          name: DBI-921-root-base-validation
+          path: |
+            dist/DBI.nro
+            dist/DBI.nro.json
+            dist/translation.bin
+          if-no-files-found: error
+          retention-days: 7
