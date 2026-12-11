@@ -14,6 +14,7 @@ import hashlib
 import json
 import struct
 import sys
+import unicodedata
 from pathlib import Path
 
 FOOTER_MAGIC = int.from_bytes(b"DBIEMB01", "little")
@@ -76,6 +77,99 @@ def validate_translation(blob: bytes) -> dict:
     }
 
 
+
+MENU_DISPLAY_KEYS = (
+    "Удалить",
+    "Переместить на SD карту",
+    "Сбросить требуемую версию",
+    "Добавить в исключения SaltyNX",
+    "Редактирование запретов",
+    "Редактирование возрастного рейтинга...",
+    "Подменить SDK",
+    "Экспортировать SDK",
+    "Создать единый репак",
+    "Проверить целостность",
+    "Открыть контент по MTP",
+    "Сдампить на SD карту",
+    "Информация о контенте",
+)
+
+STATUS_FORMAT_KEYS = (
+    "{}-{} FW:{}{} SDK:{}",
+    "{}-{} FW:{{}}{{}} SDK:{{}}",
+)
+
+
+def _display_width(value: str) -> int:
+    """Approximate the DBI console cell width, including full-width CJK glyphs."""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1 for ch in value)
+
+
+def patch_translation_table(blob: bytes) -> tuple[bytes, dict]:
+    """Remove the zhcn status tag and pad visible menu labels to clear Russian tails."""
+    data = bytearray(blob)
+    if len(data) < 32 or data[:8] != b"DBITRNS\0":
+        raise ValueError("无法修正翻译表：DBITRNS 文件头无效")
+
+    version, count, stride, ru_off, tr_off, _glyph_off = struct.unpack_from("<6I", data, 8)
+    if version != 3 or stride <= tr_off or ru_off < 4:
+        raise ValueError("无法修正翻译表：只支持有效的 DBITRNS v3")
+    if 32 + count * stride + 4 > len(data):
+        raise ValueError("无法修正翻译表：条目区被截断")
+
+    capacity = stride - tr_off
+    entries = {}
+    for i in range(count):
+        off = 32 + i * stride
+        ru_len, tr_len = struct.unpack_from("<HH", data, off)
+        if ru_len > tr_off - ru_off or tr_len > capacity:
+            raise ValueError(f"无法修正翻译表：第 {i} 条记录长度越界")
+        source = bytes(data[off + ru_off : off + ru_off + ru_len]).decode("utf-8", errors="strict")
+        translated = bytes(data[off + tr_off : off + tr_off + tr_len]).decode("utf-8", errors="strict")
+        entries.setdefault(source, []).append((off, translated))
+
+    def write_value(entry_off: int, value: str) -> None:
+        encoded = value.encode("utf-8")
+        if len(encoded) > capacity:
+            raise ValueError(f"修正后的译文超过固定记录空间：{value}")
+        start = entry_off + tr_off
+        data[start : start + capacity] = b"\0" * capacity
+        data[start : start + len(encoded)] = encoded
+        struct.pack_into("<H", data, entry_off + 2, len(encoded))
+
+    missing_status = [key for key in STATUS_FORMAT_KEYS if key not in entries]
+    if missing_status:
+        raise ValueError("缺少顶部状态栏翻译模板：" + "; ".join(missing_status))
+
+    removed_status_tags = 0
+    for key in STATUS_FORMAT_KEYS:
+        for entry_off, current in entries[key]:
+            updated = current.replace("zhcn", "")
+            if current != updated:
+                write_value(entry_off, updated)
+                removed_status_tags += 1
+
+    missing_menu = [key for key in MENU_DISPLAY_KEYS if key not in entries]
+    if missing_menu:
+        raise ValueError("缺少中间菜单翻译：" + "; ".join(missing_menu))
+
+    padded_rows = 0
+    padded_spaces = 0
+    for key in MENU_DISPLAY_KEYS:
+        for entry_off, current in entries[key]:
+            spaces = max(0, _display_width(key) - _display_width(current))
+            if spaces:
+                write_value(entry_off, current + (" " * spaces))
+                padded_rows += 1
+                padded_spaces += spaces
+
+    return bytes(data), {
+        "status_zhcn_tags_removed": removed_status_tags,
+        "menu_rows_padded": padded_rows,
+        "menu_spaces_added": padded_spaces,
+    }
+
+
 def make_footer_helper(helper_addr: int):
     """X10=file data, X11=file size -> X10=table, X11=table size, X12=DBITRNS magic.
 
@@ -131,7 +225,7 @@ def build(args) -> dict:
         raise ValueError("内置 DBI 路径超出原路径槽")
 
     base = args.base.read_bytes()
-    table = args.translation.read_bytes()
+    table, translation_fixes = patch_translation_table(args.translation.read_bytes())
     table_info = validate_translation(table)
     if len(base) < 0x80 or base[0x10:0x14] != b"NRO0":
         raise ValueError("基础文件不是有效的 NRO0 文件")
@@ -222,11 +316,15 @@ def build(args) -> dict:
         raise ValueError("内置翻译表或尾部标记写入校验失败")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    patched_translation_path = args.output.parent / "translation.bin"
+    patched_translation_path.write_bytes(table)
     args.output.write_bytes(out)
 
     report = {
         "base_nro": str(args.base),
-        "translation": str(args.translation),
+        "translation_source": str(args.translation),
+        "translation": str(patched_translation_path),
+        "translation_fixes": translation_fixes,
         "output": str(args.output),
         "dbi_version": "921",
         "translation_table": table_info,

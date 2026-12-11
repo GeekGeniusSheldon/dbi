@@ -55,5 +55,6 @@ jobs:
           path: |
             dist/DBI.nro
             dist/DBI.nro.json
+            dist/translation.bin
           if-no-files-found: error
           retention-days: 30
