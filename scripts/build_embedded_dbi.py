@@ -14,7 +14,6 @@ import hashlib
 import json
 import struct
 import sys
-import unicodedata
 from pathlib import Path
 
 FOOTER_MAGIC = int.from_bytes(b"DBIEMB01", "little")
@@ -59,7 +58,13 @@ def validate_translation(blob: bytes) -> dict:
         values.append(blob[off + tr_off : off + tr_off + tr_len].decode("utf-8", errors="strict"))
 
     joined = "\n".join(values)
-    for required in ("粘贴", "粘贴中...", "极客"):
+    for required in (
+        "粘贴",
+        "粘贴中...",
+        "极客",
+        "{}: {:.0} FW:{}{} SDK:{} 极客",
+        "{}: {:.0} FW:{{}}{{}} SDK:{{}} 极客",
+    ):
         if required not in joined:
             raise ValueError(f"当前 translation.bin 缺少预期译文：{required}")
     if "hnayzdf 翻译" in joined:
@@ -78,37 +83,16 @@ def validate_translation(blob: bytes) -> dict:
 
 
 
-MENU_DISPLAY_KEYS = (
-    "Удалить",
-    "Переместить на SD карту",
-    "Сбросить требуемую версию",
-    "Добавить в исключения SaltyNX",
-    "Патчу SaltyNX...",
-    "Патчу SaltyNX",
-    "Редактирование запретов",
-    "Редактирование возрастного рейтинга...",
-    "Подменить SDK",
-    "Экспортировать SDK",
-    "Создать единый репак",
-    "Проверить целостность",
-    "Открыть контент по MTP",
-    "Сдампить на SD карту",
-    "Информация о контенте",
-)
+STATUS_TRANSLATIONS = {
+    "{}-{} FW:{}{} SDK:{}": "{}: {:.0} FW:{}{} SDK:{} 极客",
+    "{}-{} FW:{{}}{{}} SDK:{{}}": "{}: {:.0} FW:{{}}{{}} SDK:{{}} 极客",
+}
 
-STATUS_FORMAT_KEYS = (
-    "{}-{} FW:{}{} SDK:{}",
-    "{}-{} FW:{{}}{{}} SDK:{{}}",
-)
-
-
-def _display_width(value: str) -> int:
-    """Approximate the DBI console cell width, including full-width CJK glyphs."""
-    return sum(2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1 for ch in value)
+STATUS_FORMAT_KEYS = tuple(STATUS_TRANSLATIONS)
 
 
 def patch_translation_table(blob: bytes) -> tuple[bytes, dict]:
-    """Remove the zhcn status tag and pad visible menu labels to clear Russian tails."""
+    """Fix only the two top-left DBI status-bar translation templates."""
     data = bytearray(blob)
     if len(data) < 32 or data[:8] != b"DBITRNS\0":
         raise ValueError("无法修正翻译表：DBITRNS 文件头无效")
@@ -120,57 +104,80 @@ def patch_translation_table(blob: bytes) -> tuple[bytes, dict]:
         raise ValueError("无法修正翻译表：条目区被截断")
 
     capacity = stride - tr_off
-    entries = {}
+    found = set()
+    updated_rows = 0
+
     for i in range(count):
         off = 32 + i * stride
         ru_len, tr_len = struct.unpack_from("<HH", data, off)
         if ru_len > tr_off - ru_off or tr_len > capacity:
             raise ValueError(f"无法修正翻译表：第 {i} 条记录长度越界")
         source = bytes(data[off + ru_off : off + ru_off + ru_len]).decode("utf-8", errors="strict")
-        translated = bytes(data[off + tr_off : off + tr_off + tr_len]).decode("utf-8", errors="strict")
-        entries.setdefault(source, []).append((off, translated))
+        if source not in STATUS_TRANSLATIONS:
+            continue
 
-    def write_value(entry_off: int, value: str) -> None:
-        encoded = value.encode("utf-8")
+        target = STATUS_TRANSLATIONS[source]
+        encoded = target.encode("utf-8")
         if len(encoded) > capacity:
-            raise ValueError(f"修正后的译文超过固定记录空间：{value}")
-        start = entry_off + tr_off
-        data[start : start + capacity] = b"\0" * capacity
-        data[start : start + len(encoded)] = encoded
-        struct.pack_into("<H", data, entry_off + 2, len(encoded))
+            raise ValueError("状态栏译文超过固定记录空间")
+        found.add(source)
+        start = off + tr_off
+        current = bytes(data[start : start + tr_len]).decode("utf-8", errors="strict")
+        if current != target:
+            data[start : start + capacity] = b"\0" * capacity
+            data[start : start + len(encoded)] = encoded
+            struct.pack_into("<H", data, off + 2, len(encoded))
+            updated_rows += 1
 
-    missing_status = [key for key in STATUS_FORMAT_KEYS if key not in entries]
-    if missing_status:
-        raise ValueError("缺少顶部状态栏翻译模板：" + "; ".join(missing_status))
+    missing = [key for key in STATUS_TRANSLATIONS if key not in found]
+    if missing:
+        raise ValueError("缺少顶部状态栏翻译模板：" + "; ".join(missing))
 
-    removed_status_tags = 0
-    for key in STATUS_FORMAT_KEYS:
-        for entry_off, current in entries[key]:
-            updated = current.replace("zhcn", "")
-            if current != updated:
-                write_value(entry_off, updated)
-                removed_status_tags += 1
+    # Rebuild both v3 hash indexes because translated values changed.
+    entries_end = 32 + count * stride
+    buckets = struct.unpack_from("<I", data, entries_end)[0]
+    if buckets == 0 or buckets & (buckets - 1):
+        raise ValueError("v3 哈希桶数无效")
+    index = bytearray(4 + 8 * buckets)
+    struct.pack_into("<I", index, 0, buckets)
+    key_buckets = [0] * buckets
+    value_buckets = [0] * buckets
 
-    missing_menu = [key for key in MENU_DISPLAY_KEYS if key not in entries]
-    if missing_menu:
-        raise ValueError("缺少中间菜单翻译：" + "; ".join(missing_menu))
+    def fnv1a(value: bytes) -> int:
+        h = 0x811C9DC5
+        for byte in value:
+            h = ((h ^ byte) * 0x01000193) & 0xFFFFFFFF
+        return h
 
-    padded_rows = 0
-    padded_spaces = 0
-    for key in MENU_DISPLAY_KEYS:
-        for entry_off, current in entries[key]:
-            spaces = max(0, _display_width(key) - _display_width(current))
-            if spaces:
-                write_value(entry_off, current + (" " * spaces))
-                padded_rows += 1
-                padded_spaces += spaces
+    seen_keys = set()
+    seen_values = set()
+    for i in range(count):
+        off = 32 + i * stride
+        ru_len, tr_len = struct.unpack_from("<HH", data, off)
+        key = bytes(data[off + ru_off : off + ru_off + ru_len])
+        value = bytes(data[off + tr_off : off + tr_off + tr_len])
+        if key not in seen_keys:
+            seen_keys.add(key)
+            slot = fnv1a(key) & (buckets - 1)
+            while key_buckets[slot]:
+                slot = (slot + 1) & (buckets - 1)
+            key_buckets[slot] = i + 1
+        if value and value not in seen_values:
+            seen_values.add(value)
+            slot = fnv1a(value) & (buckets - 1)
+            while value_buckets[slot]:
+                slot = (slot + 1) & (buckets - 1)
+            value_buckets[slot] = i + 1
+
+    struct.pack_into(f"<{buckets}I", index, 4, *key_buckets)
+    struct.pack_into(f"<{buckets}I", index, 4 + 4 * buckets, *value_buckets)
+    data[entries_end:] = index
 
     return bytes(data), {
-        "status_zhcn_tags_removed": removed_status_tags,
-        "menu_rows_padded": padded_rows,
-        "menu_spaces_added": padded_spaces,
+        "status_templates_updated": updated_rows,
+        "status_templates_verified": len(found),
+        "hash_buckets_rebuilt": buckets,
     }
-
 
 def make_footer_helper(helper_addr: int):
     """X10=file data, X11=file size -> X10=table, X11=table size, X12=DBITRNS magic.
